@@ -1,0 +1,303 @@
+name: Build libopus
+
+on:
+  push:
+    paths-ignore:
+      - '**.md'
+      - 'LICENSE'
+  workflow_dispatch:
+    inputs:
+      doRelease:
+        description: 'Publish new release'
+        type: boolean
+        default: true
+        required: false
+      opusRef:
+        description: 'xiph/opus git ref (branch or tag)'
+        type: string
+        default: 'v1.5.2'
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  build_libopus:
+    name: Build (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: linux64
+            os: linux
+            arch: x64
+            cmake_sys: Linux
+            cmake_proc: x86_64
+            cc: gcc
+            ar: ar
+            ranlib: ranlib
+            rc: ""
+            extra_flags: ""
+          - target: linux32
+            os: linux
+            arch: x86
+            cmake_sys: Linux
+            cmake_proc: i686
+            cc: gcc
+            ar: ar
+            ranlib: ranlib
+            rc: ""
+            extra_flags: "-m32"
+          - target: linuxarm64
+            os: linux
+            arch: arm64
+            cmake_sys: Linux
+            cmake_proc: aarch64
+            cc: aarch64-linux-gnu-gcc
+            ar: aarch64-linux-gnu-ar
+            ranlib: aarch64-linux-gnu-ranlib
+            rc: ""
+            extra_flags: ""
+          - target: win64
+            os: windows
+            arch: x64
+            cmake_sys: Windows
+            cmake_proc: x86_64
+            cc: x86_64-w64-mingw32-gcc-posix
+            ar: x86_64-w64-mingw32-ar
+            ranlib: x86_64-w64-mingw32-ranlib
+            rc: x86_64-w64-mingw32-windres
+            extra_flags: ""
+          - target: win32
+            os: windows
+            arch: x86
+            cmake_sys: Windows
+            cmake_proc: i686
+            cc: i686-w64-mingw32-gcc-posix
+            ar: i686-w64-mingw32-ar
+            ranlib: i686-w64-mingw32-ranlib
+            rc: i686-w64-mingw32-windres
+            extra_flags: ""
+          - target: winarm64
+            os: windows
+            arch: arm64
+            cmake_sys: Windows
+            cmake_proc: ARM64
+            cc: aarch64-w64-mingw32-gcc
+            ar: aarch64-w64-mingw32-ar
+            ranlib: aarch64-w64-mingw32-ranlib
+            rc: aarch64-w64-mingw32-windres
+            extra_flags: ""
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build toolchains
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y build-essential cmake ninja-build pkg-config zip unzip xz-utils curl
+
+          case "${{ matrix.target }}" in
+            linux32)
+              sudo apt-get install -y gcc-multilib
+              ;;
+            linuxarm64)
+              sudo apt-get install -y gcc-aarch64-linux-gnu
+              ;;
+            win64|win32)
+              sudo apt-get install -y mingw-w64
+              ;;
+            winarm64)
+              LLVM_MINGW_VER="20241217"
+              ARCHIVE="llvm-mingw-${LLVM_MINGW_VER}-ucrt-ubuntu-20.04-x86_64.tar.xz"
+              curl -fL --retry 3 \
+                "https://github.com/mstorsjo/llvm-mingw/releases/download/${LLVM_MINGW_VER}/${ARCHIVE}" \
+                -o /tmp/llvm-mingw.tar.xz
+              sudo mkdir -p /opt/llvm-mingw
+              sudo tar -xf /tmp/llvm-mingw.tar.xz -C /opt/llvm-mingw --strip-components=1
+              echo "/opt/llvm-mingw/bin" >> "$GITHUB_PATH"
+              ;;
+          esac
+
+      - name: Clone and build libopus (${{ matrix.target }})
+        shell: bash
+        env:
+          OPUS_REF: ${{ inputs.opusRef || 'v1.5.2' }}
+          TARGET: ${{ matrix.target }}
+          TARGET_CMAKE_SYSTEM: ${{ matrix.cmake_sys }}
+          TARGET_CMAKE_PROCESSOR: ${{ matrix.cmake_proc }}
+          TARGET_CC: ${{ matrix.cc }}
+          TARGET_AR: ${{ matrix.ar }}
+          TARGET_RANLIB: ${{ matrix.ranlib }}
+          TARGET_RC: ${{ matrix.rc }}
+          TARGET_FLAGS: ${{ matrix.extra_flags }}
+        run: |
+          set -euo pipefail
+          set -x
+
+          if [[ "$TARGET" == "winarm64" ]]; then
+            export PATH="/opt/llvm-mingw/bin:$PATH"
+            for tool in aarch64-w64-mingw32-gcc aarch64-w64-mingw32-ar \
+                        aarch64-w64-mingw32-ranlib aarch64-w64-mingw32-windres; do
+              command -v "$tool"
+            done
+          fi
+
+          mkdir -p /tmp/work /tmp/install
+          cd /tmp/work
+          git clone --depth 1 --branch "$OPUS_REF" https://github.com/xiph/opus.git
+          cd /tmp/work/opus
+
+          GIT_REV="$(git rev-parse --short HEAD)"
+          echo "opus_rev=${GIT_REV}" >> "$GITHUB_ENV"
+
+          TOOLCHAIN_FILE="/tmp/work/toolchain.cmake"
+          cat > "$TOOLCHAIN_FILE" <<EOF
+          set(CMAKE_SYSTEM_NAME ${TARGET_CMAKE_SYSTEM})
+          set(CMAKE_SYSTEM_PROCESSOR ${TARGET_CMAKE_PROCESSOR})
+          set(CMAKE_C_COMPILER ${TARGET_CC})
+          set(CMAKE_AR ${TARGET_AR})
+          set(CMAKE_RANLIB ${TARGET_RANLIB})
+          set(CMAKE_C_FLAGS_INIT "${TARGET_FLAGS}")
+          set(CMAKE_FIND_ROOT_PATH_MODE_PROGRAM NEVER)
+          set(CMAKE_FIND_ROOT_PATH_MODE_LIBRARY ONLY)
+          set(CMAKE_FIND_ROOT_PATH_MODE_INCLUDE ONLY)
+          EOF
+
+          if [[ -n "$TARGET_RC" ]]; then
+            echo "set(CMAKE_RC_COMPILER ${TARGET_RC})" >> "$TOOLCHAIN_FILE"
+          fi
+
+          cmake -S . -B build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="/tmp/install/${TARGET}" \
+            -DCMAKE_INSTALL_LIBDIR=lib \
+            -DCMAKE_POSITION_INDEPENDENT_CODE=ON \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DOPUS_BUILD_SHARED_LIBRARY=OFF \
+            -DOPUS_BUILD_TESTING=OFF \
+            -DOPUS_BUILD_PROGRAMS=OFF \
+            -DOPUS_INSTALL_PKG_CONFIG_MODULE=ON \
+            -DOPUS_INSTALL_CMAKE_CONFIG_MODULE=OFF \
+            -DOPUS_FIXED_POINT=OFF \
+            -DOPUS_STACK_PROTECTOR=OFF
+
+          cmake --build build --parallel "$(nproc)"
+          cmake --install build
+
+          # Ensure static archive symbol index is cleanly generated for the target
+          "${TARGET_RANLIB}" "/tmp/install/${TARGET}/lib/libopus.a"
+
+      - name: Package artifact (${{ matrix.target }})
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          TARGET_OS: ${{ matrix.os }}
+        run: |
+          set -euo pipefail
+          set -x
+
+          PKG_NAME="libopus-${{ env.opus_rev }}-${TARGET}"
+          PKG_ROOT="/tmp/pkg/${PKG_NAME}"
+          INSTALL_ROOT="/tmp/install/${TARGET}"
+
+          mkdir -p "${PKG_ROOT}/include" "${PKG_ROOT}/lib" \
+            "${PKG_ROOT}/licenses" "${GITHUB_WORKSPACE}/artifacts"
+
+          cp -r "${INSTALL_ROOT}/include/opus" "${PKG_ROOT}/include/"
+
+          if [[ ! -f "${INSTALL_ROOT}/lib/libopus.a" ]]; then
+            echo "libopus.a was not produced for ${TARGET}."
+            exit 1
+          fi
+          cp "${INSTALL_ROOT}/lib/libopus.a" "${PKG_ROOT}/lib/"
+
+          if [[ -d "${INSTALL_ROOT}/lib/pkgconfig" ]]; then
+            cp -r "${INSTALL_ROOT}/lib/pkgconfig" "${PKG_ROOT}/lib/"
+          fi
+
+          cp /tmp/work/opus/COPYING "${PKG_ROOT}/licenses/LICENSE-opus.txt"
+
+          cd /tmp/pkg
+          if [[ "$TARGET_OS" == "windows" ]]; then
+            zip -9 -r "${GITHUB_WORKSPACE}/artifacts/${PKG_NAME}.zip" "${PKG_NAME}"
+          else
+            tar --sort=name -I "xz -T0" \
+              -cf "${GITHUB_WORKSPACE}/artifacts/${PKG_NAME}.tar.xz" "${PKG_NAME}"
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: libopus-${{ matrix.target }}
+          overwrite: true
+          if-no-files-found: error
+          path: artifacts/*
+
+  publish_release:
+    name: Publish release
+    if: >-
+      ${{
+        !cancelled() &&
+        (github.event_name == 'push' || inputs.doRelease == true) &&
+        needs.build_libopus.result == 'success'
+      }}
+    needs: build_libopus
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: libopus-*
+          merge-multiple: true
+          path: artifacts
+
+      - name: Create release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+
+          RELDATE="$(date -u +'%Y-%m-%d %H:%M UTC')"
+          TAGNAME="autobuild-$(date -u +'%Y-%m-%d-%H-%M')"
+          cd artifacts
+
+          RELEASE_FILES=( *.zip *.tar.xz )
+          if (( ${#RELEASE_FILES[@]} == 0 )); then
+            echo "No build artifacts were downloaded."
+            exit 1
+          fi
+
+          sha256sum "${RELEASE_FILES[@]}" > checksums.sha256
+
+          gh release create "$TAGNAME" \
+            --title "libopus Build ${RELDATE}" \
+            --notes "Prebuilt static libopus.a and opus headers for Linux and Windows (x86, x64 and ARM64)." \
+            "${RELEASE_FILES[@]}" checksums.sha256
+
+          mkdir -p latest
+          for file in "${RELEASE_FILES[@]}"; do
+            filename="${file##*/}"
+            target="${filename##*-}"
+            cp "$file" "latest/libopus-latest-${target}"
+          done
+
+          (
+            cd latest
+            LATEST_FILES=( * )
+            sha256sum "${LATEST_FILES[@]}" > checksums.sha256
+          )
+
+          gh release delete latest --cleanup-tag --yes || true
+          gh release create latest \
+            --title "Latest libopus Build (${RELDATE})" \
+            --notes "Rolling latest static libopus builds for MoonVine." \
+            latest/*
